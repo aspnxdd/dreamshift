@@ -280,14 +280,20 @@ case "$cmd" in
     shift 2
     # Anywhere else the files keep the old server's ids: a new target folder is root's only.
     [ "$target" = / ] || [ -e "$target" ] || install -d -m 0700 "$target"
-    # A restore of one folder does not write the dump, so the one the last nightly run left must not go over the live
-    # database: it waits aside and comes back unless this restore wrote a new one.
+    # Keep the nightly dump aside so a filtered restore cannot put it over the live database.
+    # Restic can write a new dump and still fail on another file.
     if [ "$target" = / ] && [ -f "$HS_DUMP/db.sqlite" ]; then
       aside="$HS_DUMP/db.sqlite.before-restore"
       mv -f "$HS_DUMP/db.sqlite" "$aside"
-      trap '[ -f "$HS_DUMP/db.sqlite" ] || mv -f "$aside" "$HS_DUMP/db.sqlite"; rm -f "$aside"' EXIT
+      restic_ok=0
+      trap 'if [ "$restic_ok" = 1 ] && [ -f "$HS_DUMP/db.sqlite" ]; then
+        rm -f "$aside"
+      else
+        mv -f "$aside" "$HS_DUMP/db.sqlite"
+      fi' EXIT
     fi
     restic restore "$snap" --target "$target" "$@"
+    restic_ok=1
     if [ "$target" = / ]; then
       owners_here
       if [ -f "$HS_DUMP/db.sqlite" ]; then put_back_headscale; fi

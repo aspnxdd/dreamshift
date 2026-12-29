@@ -391,7 +391,7 @@ test('taskdesk-backup: a restore to / puts the dump back as Headscale\'s databas
 
 // Every nightly run leaves its dump in /var/backups/taskdesk/headscale: a restore to / puts a dump over the live database
 // only when it brought one. The fake restic writes the snapshot's dump only when the restore asks for it (--include,
-// or no include at all), or fails before it writes anything.
+// or no include at all). It can still fail on another file after writing the dump.
 function restoreNetwork(includes, fail) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'td-restore-net-'));
   try {
@@ -405,10 +405,12 @@ function restoreNetwork(includes, fail) {
     fs.mkdirSync(bin);
     const me = [process.getuid(), process.getgid()];
     fs.writeFileSync(path.join(bin, 'id'), `#!/usr/bin/env bash\ncase "$*" in "-u headscale") echo ${me[0]} ;; "-g headscale") echo ${me[1]} ;; -u|"") echo 0 ;; *) exit 1 ;; esac\n`, { mode: 0o755 });
-    fs.writeFileSync(path.join(bin, 'restic'), `#!/usr/bin/env bash\n${fail ? 'exit 1' : ''}
+    fs.writeFileSync(path.join(bin, 'restic'), `#!/usr/bin/env bash
 d="$TASKDESK_STATE_ROOT/var/backups/taskdesk/headscale" inc=0 hit=0
 while [ $# -gt 0 ]; do [ "$1" != --include ] || { inc=1; case /var/backups/taskdesk/headscale/db.sqlite in "$2" | "$2"/*) hit=1 ;; esac; shift; }; shift; done
-[ $inc = 1 ] && [ $hit = 0 ] || printf snapshot > "$d/db.sqlite"\n`, { mode: 0o755 });
+[ $inc = 1 ] && [ $hit = 0 ] || printf snapshot > "$d/db.sqlite"
+exit ${fail === 'restic' ? 17 : 0}\n`, { mode: 0o755 });
+    if (fail === 'install') fs.writeFileSync(path.join(bin, 'install'), '#!/usr/bin/env bash\nexit 17\n', { mode: 0o755 });
     const envFile = path.join(tmp, 'backup.env');
     fs.writeFileSync(envFile, 'RESTIC_REPOSITORY=/tmp/fake-repo\n');
     const r = spawnSync('bash', [SCRIPT, 'restore', 'latest', '/', ...includes.flatMap((i) => ['--include', i])], {
@@ -422,17 +424,19 @@ while [ $# -gt 0 ]; do [ "$1" != --include ] || { inc=1; case /var/backups/taskd
   }
 }
 
-test('taskdesk-backup: a restore to / puts back only a dump it brought, and a failed one keeps the nightly dump', () => {
+test('taskdesk-backup: a restore to / puts back only a dump it brought, and a failed restic keeps the nightly dump', () => {
   for (const [includes, fail, live, dump] of [
-    [['/srv/taskdesk/data'], false, 'live', 'nightly'],
-    [['/etc/taskdesk'], false, 'live', 'nightly'],
-    [['/var/lib/headscale', '/var/backups/taskdesk/headscale'], false, 'snapshot', 'snapshot'],
-    [[], false, 'snapshot', 'snapshot'],
-    [['/srv/taskdesk/data'], true, 'live', 'nightly'],
+    [['/srv/taskdesk/data'], null, 'live', 'nightly'],
+    [['/etc/taskdesk'], null, 'live', 'nightly'],
+    [['/var/lib/headscale', '/var/backups/taskdesk/headscale'], null, 'snapshot', 'snapshot'],
+    [[], null, 'snapshot', 'snapshot'],
+    [['/srv/taskdesk/data'], 'restic', 'live', 'nightly'],
+    [[], 'restic', 'live', 'nightly'],
+    [[], 'install', 'live', 'snapshot'],
   ]) {
     const r = restoreNetwork(includes, fail);
-    const row = `${includes.join(' ') || 'everything'}${fail ? ' (restic fails)' : ''}: ${r.out}`;
-    assert.equal(r.status !== 0, fail, row);
+    const row = `${includes.join(' ') || 'everything'}${fail ? ` (${fail} fails)` : ''}: ${r.out}`;
+    assert.equal(r.status, fail ? 17 : 0, row);
     assert.deepEqual([r.live, r.dump, r.files], [live, dump, ['db.sqlite']], row);
   }
 });
